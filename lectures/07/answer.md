@@ -364,4 +364,4 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 - 片付けの状況：済
 - `terraform destroy` の最後の行：Destroy complete! Resources: 37 destroyed.
 - state 用のバケットの削除（`delete-state-bucket.sh` の最後の行。バケット名に含まれるアカウント ID は伏せます）：
-  - バケット simplechat-tfstate-<ACCOUNT_ID>-us-east-1 を削除しました。
+  - バケット simplechat-tfstate-<ACCOUNT_ID>-us-east-1 を削除しました。AWS CLIでリソースが残っていないことを確かめた。
