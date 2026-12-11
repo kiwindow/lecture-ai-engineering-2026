@@ -72,14 +72,11 @@
 
 ## 宿題
 
-<!-- 基礎・実装・発展1・発展2の順に進め、できたところまで書いて提出します。 -->
-
-- どこまで進んだか：基礎 / 実装
+- どこまで進んだか：基礎 / 実装 / 発展１/ 発展 2 
 - やったこと：
-
-未記入
-
-- 基礎の記録（動作・公開範囲・構成・月額試算。実装・発展1・発展2 は下の欄に書きます）：
+  - 基礎：初回デプロイ (36 リソース) を行い、画面・Lambda のログで動作を確かめた。トークンなしの curl で 401 になることを確かめた。terraform state list で構成を整理し、ログのトークン数から推論の月額を試算した。画面で起きた 504 エラーの原因を、ブラウザの開発者ツール・Lambda のログ・API Gateway のメトリクスで調べた。
+  - 実装：index.py の maxTokens を 512 から 1024 に変え、plan で差分 (source_code_hash の更新だけ) を読んでから再デプロイした。同じ質問で前後を比べ、git restore と plan・apply で元に戻した。
+  - 発展1：LLM の接続先を Gemini API (gemini-3.5-flash-lite) に変えた。API キーは Secrets Manager に保存し、Lambda にはそのシークレットだけを読む権限を付けた。curl で失敗の例を 3 つ確かめ、最後に Bedrock の構成に戻した。
 
   **動作**
 
@@ -139,8 +136,10 @@
 
 - AI ツールを使った箇所と、自分で確かめた範囲：
 
-  - 使った箇所：コマンドの意味の説明、ログ・メトリクスの読み方、504 エラーの原因の絞り込み、月額試算の計算、answer.md の表の下書き。
-  - 自分で確かめた範囲：コマンドはすべて自分で実行し、表や数値はその出力と照らし合わせた。画面のエラー表示が消えていたこと、Console の 504 は自分で見て確かめた。Bedrock の単価は料金ページで確かめた。
+  - 使った箇所 (基礎)：コマンドの意味の説明、ログ・メトリクスの読み方、504 エラーの原因の絞り込み、月額試算の計算、answer.md の表の下書き。
+  - 使った箇所 (実装)：変更する場所と手順の確認、前後の比較の表の下書き。
+  - 使った箇所 (発展1)：index.py の invoke_gemini などの関数と、lambda.tf の Secrets Manager の data・権限・環境変数は、AI が書いたコードをもとにした。
+  - 自分で確かめた範囲：コマンドはすべて自分で実行し、表や数値はその出力と照らし合わせた。画面のエラー表示が消えていたこと、Console の 504 は自分で見て確かめた。Bedrock の単価は料金ページで確かめた。発展1 では、curl で API の形を確かめ、py_compile・validate・plan で差分を読み、apply 後のログで動作と役割の変換を確かめた。失敗の観測 (curl の 3 つの試し) も自分で実行した。
 
 
 - 気づき・疑問：
@@ -154,8 +153,6 @@
 
 
 ### 実装 の記録
-
-<!-- 実装まで進んだら書きます。 -->
 
 - 変更したところと理由：
   - `simplechat/lambda/index.py` の `maxTokens` を 512 から 1024 に変えた。
@@ -208,14 +205,73 @@ Plan: 0 to add, 1 to change, 0 to destroy.
 
 ### 発展1 の記録
 
-<!-- 発展1 まで進んだら書きます。API キーは書きません。 -->
-
 - 接続先と、使ったモデル：
+  - 外部の LLM API：Gemini API (generateContent、v1beta)
+  - モデル：gemini-3.5-flash-lite (terraform.tfvars の model_id で、環境変数 MODEL_ID として Lambda に渡した)
+
 - API の仕様（認証・リクエストとレスポンスの形）：
+
+  | 項目 | Bedrock (Nova、元のコード) | Gemini API (発展1) |
+  |---|---|---|
+  | 呼び出し先 | bedrock_client.invoke_model | POST https://generativelanguage.googleapis.com/v1beta/models/<モデル>:generateContent |
+  | 認証 | Lambda の実行ロール (IAM) | ヘッダー x-goog-api-key |
+  | 会話の履歴 | messages。役割は user・assistant | contents。役割は user・model |
+  | 発言の本文 | "content": [{"text": ...}] | "parts": [{"text": ...}] |
+  | 生成の設定 | inferenceConfig (maxTokens など) | generationConfig (maxOutputTokens など) |
+  | 回答 | output.message.content[0].text | candidates[0].content.parts の text |
+  | 終わった理由 | stopReason (end_turn など) | finishReason (STOP など) |
+  | トークン数 | usage (inputTokens、outputTokens) | usageMetadata (promptTokenCount、candidatesTokenCount) |
+
+  - 先に curl で 1 リクエストを送り、HTTP 200 と、回答・finishReason・usageMetadata の位置を確かめてから、index.py を書き換えた。
+  - HTTP の呼び出しは、Python の標準ライブラリ urllib.request で書いた (追加のパッケージは使っていない)。タイムアウトは、API Gateway の上限 (29 秒) より短い 25 秒にした。
+
 - API キーの渡し方：
+  - API キーは、Terraform を通さずに AWS CLI で Secrets Manager に保存した (`aws secretsmanager create-secret --name simplechat/gemini-api-key --secret-string "$GEMINI_API_KEY"`)。キーの値は、コマンドにも画面にも書いていない。
+  - lambda.tf では、data "aws_secretsmanager_secret" で名前からシークレットを探し、ARN だけを使った。plan にも state にも、キーの値は出ない。
+  - Lambda の実行ロールに、このシークレット 1 つだけを対象にした secretsmanager:GetSecretValue の権限を、別のポリシー (gemini-secret-read) として付けた。
+  - Lambda の環境変数 GEMINI_API_KEY_SECRET_ARN に、シークレットの ARN を渡した。index.py では、最初の 1 回だけ Secrets Manager から読み、グローバル変数に入れて使い回す。
+  - plan は `Plan: 1 to add, 1 to change, 0 to destroy.` (権限の追加と、Lambda のコード・環境変数の更新) だった。
+
 - 観測した失敗と、その原因・修正の根拠：
+
+  | 試したこと | 失敗の種類 | 予想 | 実際の結果 |
+  |---|---|---|---|
+  | 役割を assistant のまま送る | 入力 | 400 | HTTP 200。拒否されずに回答が返った |
+  | モデル名を誤る | 接続 | 404 | HTTP 404 (NOT_FOUND)。「models/... is not found for API version v1beta」 |
+  | API キーを誤る | 認証 | 401・403 | HTTP 400 (INVALID_ARGUMENT)、reason = API_KEY_INVALID |
+  | 自分 (Student ロール) でシークレットの値を読む | 権限 | | AccessDeniedException。Student ロールには GetSecretValue がない |
+
+  - いずれも curl で、Lambda を通さずに 1 リクエストずつ確かめた。
+  - 無効な API キーは 401・403 ではなく 400 で返った。ステータスコードだけでは原因を決められないので、index.py では HTTP エラーの本文 (message と reason) をログに残すようにした。
+  - 役割の assistant は拒否されなかったが、index.py では仕様 (役割は user と model) に合わせて model に変えている。仕様にない値は、将来のモデルや API の版で拒否される可能性があるため。
+  - parts には本文 (text) のほかに thoughtSignature が含まれていた。index.py では、text を持つ要素だけをつないで回答にしている。
+  - シークレットの値は、自分のロールでは読めず、Lambda のロールだけが読める。Lambda には、このシークレット 1 つだけを読む権限を付けた。
+
 - 動作の結果（Lambda のログなど）：
+
+```text
+Using model: gemini-3.5-flash-lite
+Loaded the Gemini API key from Secrets Manager
+Gemini finishReason: STOP usage: {"promptTokenCount": 9, "candidatesTokenCount": 37, "totalTokenCount": 46, ...}
+REPORT ... Duration: 3165.20 ms    Billed Duration: 3495 ms    Memory Size: 128 MB    Max Memory Used: 92 MB    Init Duration: 328.80 ms
+```
+
+  - 画面から質問すると、Gemini の回答が表示された。最初の 1 回はコールドスタートで、Secrets Manager からキーを読んだ。
+  - 会話を 3 往復続けると、Gemini に送った履歴の役割は user → model → user → model → user になった。画面の assistant が、Gemini に送るときに model に変わっていることを確かめた。
+
 - 元に戻した結果（発展2 に進む場合。plan の最後の行と、ログの `Using model:`）：
+  - `git restore simplechat/lambda/index.py simplechat/terraform/lambda.tf` でコードを戻し、terraform.tfvars の model_id を手で "us.amazon.nova-lite-v1:0" に書き直した。
+  - plan では、発展1 で加えた権限 (gemini-secret-read) の削除と、Lambda の更新 (source_code_hash が元の値に戻り、環境変数 GEMINI_API_KEY_SECRET_ARN が消え、MODEL_ID が nova-lite に戻る) だけが出ることを確かめてから、apply した。
+  - plan の最後の行：
+
+```text
+Plan: 0 to add, 1 to change, 1 to destroy.
+```
+
+  - 戻したあとに「桃太郎」について質問すると、ログの Using model: は us.amazon.nova-lite-v1:0 になり、Bedrock が回答した (Duration 4,291 ms、コールドスタート)。
+  - Secrets Manager のシークレット (simplechat/gemini-api-key) は Terraform の管理外なので、戻したあとも残っている。片付けのときに AWS CLI で削除する。
+
+
 
 ### 発展2 の記録
 
