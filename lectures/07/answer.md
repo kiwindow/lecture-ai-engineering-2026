@@ -74,7 +74,7 @@
 
 <!-- 基礎・実装・発展1・発展2の順に進め、できたところまで書いて提出します。 -->
 
-- どこまで進んだか：基礎 / 実装 / 発展1 / 発展2
+- どこまで進んだか：基礎 / 実装
 - やったこと：
 
 未記入
@@ -158,9 +158,53 @@
 <!-- 実装まで進んだら書きます。 -->
 
 - 変更したところと理由：
+  - `simplechat/lambda/index.py` の `maxTokens` を 512 から 1024 に変えた。
+  - 理由：基礎で 7 回続けて質問したところ、6 回が stopReason = max_tokens で、回答が途中で切れていた。上限を上げると、回答が最後まで返るか、料金と応答時間がどう変わるかを確かめたかった。
+
 - plan の差分（最後の行と、変わるリソース）：
+
+```text
+Plan: 0 to add, 1 to change, 0 to destroy.
+
+  # aws_lambda_function.chat will be updated in-place
+  ~ resource "aws_lambda_function" "chat" {
+        id                             = "simplechat-chat"
+      ~ last_modified                  = "2026-12-11T09:26:45.235+0000" -> (known after apply)
+      ~ source_code_hash               = "97za2F2JQ5p2DkQFhVZZKgsRebHPG5rElraaqnXIPoM=" -> "4SHGGW3bfHtKB04mdg/PKizWKRLQiY0dh0X0jgaPJlg="
+        tags                           = {}
+        # (30 unchanged attributes hidden)
+
+        # (4 unchanged blocks hidden)
+    }
+```
+
+  - 変わるのは aws_lambda_function.chat の 1 つだけで、置き換えではなく、その場での更新 (update in-place)。コードの変更は source_code_hash の変化として表れた。
+
 - 変更の前後の結果（同じ質問での違い）：
+
+  | 項目 | 変更前 (512) | 変更後 (1024) | 戻した後 (512) |
+  |---|---|---|---|
+  | stopReason | max_tokens | max_tokens | max_tokens |
+  | 入力トークン数 | 63 | 63 | 63 |
+  | 出力トークン数 | 512 | 1,024 | 512 |
+  | Duration | 6,141 ms | 9,169 ms | 6,096 ms |
+  | 月額試算 (20,000 回/月) | 約 398 円 | 約 784 円 | 約 398 円 |
+
+  - 上限を倍にしても、この質問では回答が最後まで返らなかった (まだ max_tokens)。maxTokens は打ち切る位置を決めるだけで、回答を短くまとめさせるものではない。
+  - 出力が 2 倍になり、応答時間は約 1.5 倍、推論の料金は約 2 倍になった。API Gateway の 29 秒の上限にも近づく。
+  - 3 回ともコールドスタートだった。apply のたびに Lambda のコードが入れ替わり、新しい実行環境で起動したため。
+
 - 戻し方と、戻した結果：
+  - `git restore simplechat/lambda/index.py` で index.py を元に戻し、`git diff` で index.py の差分がないことを確かめた。
+  - `terraform plan -out=day7.tfplan` で、aws_lambda_function.chat の source_code_hash が元の値に戻ることを確かめてから、apply した。
+
+```text
+Plan: 0 to add, 1 to change, 0 to destroy.
+      ~ source_code_hash               = "4SHGGW3bfHtKB04mdg/PKizWKRLQiY0dh0X0jgaPJlg=" -> "97za2F2JQ5p2DkQFhVZZKgsRebHPG5rElraaqnXIPoM="
+```
+
+  - 戻した後の source_code_hash は、演習の最初の plan と同じ値 (97za2F2…) になった。同じ質問を送ると、出力 512 トークン、Duration 6,096 ms で、変更前 (6,141 ms) とほぼ同じ動きに戻った。
+  - 実装の変更は Lambda のコードだけで済み、ほかのリソースは作り直されなかった。
 
 ### 発展1 の記録
 
