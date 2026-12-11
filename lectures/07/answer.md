@@ -76,9 +76,82 @@
 
 - どこまで進んだか：基礎 / 実装 / 発展1 / 発展2
 - やったこと：
+
+未記入
+
 - 基礎の記録（動作・公開範囲・構成・月額試算。実装・発展1・発展2 は下の欄に書きます）：
+
+  **動作**
+
+    | 時刻 (UTC) | モデル | 入力 | 出力 | stopReason | Duration | 起動 |
+  |---|---|---|---|---|---|---|
+  | 09:36:26 | us.amazon.nova-lite-v1:0 | 2 | 37 | end_turn | 2,781 ms | コールドスタート (Init 402 ms) |
+  | 10:36:17 | us.amazon.nova-lite-v1:0 | 8 | 46 | end_turn | 2,476 ms | コールドスタート |
+  | 10:38:59 | us.amazon.nova-lite-v1:0 | (未確認) | (未確認) | (未確認) | 373 ms | ウォームスタート |
+
+  - 画面で質問を送ると、回答が返ってくる。
+  - 対話を続けるたびに入力トークンが約 520 ずつ増えた。それまでの会話の履歴を、毎回まとめて送り直していることが確認できた。
+  - 7 回続けた会話では、6 回が stopReason = max_tokens で、出力が上限の 512 で切れていた。
+
+  **公開範囲**
+
+  | 対象 | 誰が使えるか | 確かめた方法 |
+  |---|---|---|
+  | 画面の URL | 誰でも開けるが、表示されるのはログイン画面だけ | ブラウザで開いた |
+  | API (/chat) | Cognito のトークンを持つ人だけ | トークンなしの curl で HTTP/2 401 (x-amzn-errortype: UnauthorizedException) |
+  | サインアップ | できない。ログインできるのは allowed_emails に書いた 1 人だけ | plan の allow_admin_create_user_only = true |
+
+  - ログインしないと、質問を送れない。401 は API Gateway の入口で返るので、Lambda と Bedrock は呼ばれない (curl の直後の Lambda のログに何も出なかった。API Gateway のメトリクスでも、その時刻は IntegrationLatency の記録がなかった)。そのため料金もかからない。
+
+  **構成** (terraform state list より。リソース 36 個、data 8 個)
+
+  | 役割 | サービス | リソース | 数 |
+  |---|---|---|---|
+  | 画面の配信 (CDN) | CloudFront | aws_cloudfront_distribution.website、aws_cloudfront_origin_access_control.website | 2 |
+  | 画面ファイルの保存 | S3 | aws_s3_bucket.website、_public_access_block、_policy、_cors_configuration、aws_s3_object.index_html、.config_js、.frontend[...] ×2 | 8 |
+  | 利用者の認証 | Cognito | aws_cognito_user_pool.chatbot、_user_pool_client.chatbot、_user.allowed[0] | 3 |
+  | API の入口 | API Gateway | aws_api_gateway_rest_api.chatbot、_resource.chat、_method ×3、_integration ×3、_method_response ×2、_integration_response ×2、_gateway_response ×2、_authorizer.cognito、_deployment.chatbot、_stage.prod | 17 |
+  | アプリの処理 | Lambda | aws_lambda_function.chat、aws_lambda_permission.api_gateway | 2 |
+  | 回答の生成 | Bedrock | Terraform では作らない。IAM の権限 (aws_iam_role_policy.chat_lambda_bedrock) と、Lambda の環境変数 MODEL_ID で呼び出す | 0 |
+  | ログ | CloudWatch Logs | aws_cloudwatch_log_group.chat_lambda (保存期間 7 日) | 1 |
+  | (権限) | IAM | aws_iam_role.chat_lambda、aws_iam_role_policy.chat_lambda_bedrock、aws_iam_role_policy_attachment.chat_lambda_basic | 3 |
+  | 合計 | | | 36 |
+
+  - API Gateway が 17 個と一番多い。1 つの API を、パス・メソッド・Lambda との接続・CORS 用の OPTIONS・認証・公開ステージなどの細かい部品で組み立てているため。
+
+  **月額試算** (推論のみ)
+
+  - 前提：利用者 100 人 × 1 日 10 回 × 20 日 = 20,000 回/月、1 ドル = 157 円 (2026-12-11 時点の目安)
+  - 単価：Amazon Bedrock の料金ページ、us-east-1、Amazon Nova Lite。入力 $0.06、出力 $0.24 (100 万トークンあたり)
+  - トークン数：画面から 7 回続けて質問したときのログの usage を使った。出力は毎回 512 (maxTokens の上限)。入力は 49 → 2,653 と、1 回ごとに約 520 ずつ増えた (前の回答と新しい質問が入力に含まれるため)
+  - 計算式：20,000 × (入力トークン数 × 0.06 + 出力トークン数 × 0.24) ÷ 1,000,000
+
+  | シナリオ | 入力 | 出力 | 1 回あたり | 月額 |
+  |---|---|---|---|---|
+  | 毎回 1 問だけ (会話を続けない) | 49 | 512 | $0.000126 | $2.52 (約 395 円) |
+  | 7 回の会話の平均 | 1,535 | 512 | $0.000215 | $4.30 (約 675 円) |
+  | 長めの会話 (7 回目相当) | 2,653 | 512 | $0.000282 | $5.64 (約 886 円) |
+
+  - 出力の単価は入力の 4 倍なので、短い会話では料金のほとんどを出力が占める (1 問だけの場合で約 98%)。会話が続くと入力が増え続け、長い会話では入力の割合が半分を超える。
+  - 出力は maxTokens = 512 で頭打ちになるため、1 回あたりの出力の料金には上限がある。ただし実際には、7 回中 6 回で回答が途中で切れていた。
+  - Lambda・API Gateway・CloudFront・S3・CloudWatch Logs の料金は含めていない。これらも利用量に応じてかかり、無料利用枠の条件は別に確かめる必要がある。
+
+
 - AI ツールを使った箇所と、自分で確かめた範囲：
+
+  - 使った箇所：コマンドの意味の説明、ログ・メトリクスの読み方、504 エラーの原因の絞り込み、月額試算の計算、answer.md の表の下書き。
+  - 自分で確かめた範囲：コマンドはすべて自分で実行し、表や数値はその出力と照らし合わせた。画面のエラー表示が消えていたこと、Console の 504 は自分で見て確かめた。Bedrock の単価は料金ページで確かめた。
+
+
 - 気づき・疑問：
+
+  - 長い会話の途中で「cat」と送ったとき、画面に「エラーが発生しました」といったコメントが出た。しかし、暫くして見直すと、そのエラーの文字は消えていた。ブラウザの開発者ツールの Console には status code 504 が記録されていた。API Gateway のメトリクスでは、その時刻 (10:13 UTC) に 5XXError が 1 件、IntegrationLatency が上限の 29,000 ms だった。API Gateway が Lambda の返事を 29 秒待って打ち切ったことが分かった。
+  - 一方、Lambda のログでは、同じリクエストは 10:13:02.494 に始まり 10:13:05.062 に終わっていた (Duration 2,568 ms)。Bedrock の回答も受け取っていた。原因は Lambda の中ではなく、API Gateway と Lambda の間にあると考えられた。
+  - 会話をクリアして同じ「cat」を送ると、200 で 4.55 秒で回答が返り、再現しなかった。
+  - エラーになった回の回答は、画面の会話履歴に入らなかった。次の質問では、user の発言が 2 つ続く形で Bedrock に送られていた。また、利用者に回答が届かなくても、Bedrock の料金 (入力 2,646、出力 512 トークン) はかかっていた。
+  - コールドスタートの回は 2,476 ms、同じ実行環境が使い回された回は 373 ms で、約 6.6 倍の差があった。差の大部分は Init (約 0.3 秒) ではなく、関数の中で Bedrock につなぐ準備の時間 (約 1.7 秒) だった。
+  - Lambda のログには、利用者の質問と回答の全文が残っていた。
+
 
 ### 実装 の記録
 
